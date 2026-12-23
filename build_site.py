@@ -108,76 +108,91 @@ BOT_ANCHORS = [("2008-10", 1664.93), ("2013-06", 1849.65), ("2016-01", 2638.30),
                ("2019-01", 2440.91), ("2024-09", 2689.70)]
 
 
-def http_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+KLINE_API = "https://web.ifzq.gtimg.cn/appstock/app/kline/kline"
+QUOTE_API = "https://qt.gtimg.cn/q=sh000001"
+
+
+def http_json(url, referer="https://gu.qq.com/"):
+    """带 UA 与 Referer 的取数。腾讯接口缺 Referer 会被 WAF 拦成 501。"""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": UA, "Referer": referer,
+                      "Accept": "*/*", "Connection": "close"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
-def fetch_sse_days(n=12):
-    """腾讯上证日线：返回最近 n 个交易日日期列表（升序，YYYY-MM-DD）。
+def fetch_sse_day_rows(n=320):
+    """腾讯上证日线：最近 n 个交易日，升序。
 
-    仅用于判断「最近一个已收盘交易日」，不参与模型计算。
+    每项：{"d": 日期, "c": 收盘, "h": 最高, "l": 最低}
+
+    说明：2026-12 起腾讯旧接口 appstock/app/fqkline/get 已被 WAF 封禁（恒返 501），
+    改用同一家的 appstock/app/kline/kline（不传 fq 参数）。该接口单次最多约 2000 根，
+    这里只取最近 320 根（约 15 个月），足以覆盖「当月 + 上月」，不用于长历史。
     """
-    end = now_bj().strftime("%Y-%m-%d")
-    start = (now_bj() - timedelta(days=40)).strftime("%Y-%m-%d")
-    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
-           f"param=sh000001,day,{start},{end},{n},qfq")
-    j = http_json(url)
-    data = j["data"]["sh000001"]
-    arr = data.get("qfqday") or data.get("day")
+    j = http_json(f"{KLINE_API}?param=sh000001,day,,,{n}")
+    arr = j["data"]["sh000001"].get("day")
     if not arr:
         raise RuntimeError("日线数据为空")
-    return [row[0] for row in arr][-n:]
+    return [{"d": r[0], "c": float(r[2]), "h": float(r[3]), "l": float(r[4])}
+            for r in arr]
+
+
+def fetch_sse_days(n=12):
+    """最近 n 个交易日日期列表（升序，YYYY-MM-DD）。"""
+    return [r["d"] for r in fetch_sse_day_rows(n)][-n:]
 
 
 def fetch_sse_months(start="1999-01-01", end=None):
     """腾讯上证月线：{YYYY-MM: (high, low, close)}
 
     end 传入「最近已收盘交易日」（见 last_settled_trade_date）。
-    腾讯接口按 end 截止聚合：当月未走完时，返回的当月记录只累计到 end 当日，
-    close 即该日真实收盘价（实测 end=2026-12-22 -> 当月 close 3603.06，
-    恰为 12-22 收盘；不传 end 则取到盘中实时价，会污染数据）。
+
+    旧版接口支持按 end 截止聚合（当月K线只累计到 end 当日）。2026-12 起该接口
+    被 WAF 封禁，新接口不支持 end，返回的当月K线恒为「截至此刻」（盘中即盘中价）。
+    因此改为两步：
+      1. 取月线全量，作为历史月份的来源；
+      2. 当月（end 所在月）用日线自行聚合到 end 当日，保证拿到的是真实收盘价，
+         而不是盘中价。跨月首日、end 恰好是月末时同样成立。
     """
     if end is None:
         end = last_settled_trade_date()
-    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
-           f"param=sh000001,month,{start},{end},400,qfq")
-    j = http_json(url)
-    data = j["data"]["sh000001"]
-    arr = data.get("qfqmonth") or data.get("month")
+
+    j = http_json(f"{KLINE_API}?param=sh000001,month,,,400")
+    arr = j["data"]["sh000001"].get("month")
+    if not arr:
+        raise RuntimeError("月线数据为空")
+
     out = {}
     for row in arr:
         d = row[0]
-        c, h, l = float(row[2]), float(row[3]), float(row[4])
-        out[d[:7]] = (h, l, c)
+        out[d[:7]] = (float(row[3]), float(row[4]), float(row[2]))
+
+    # 用日线重算当月，截断到 end 当日
+    month = end[:7]
+    days = [r for r in fetch_sse_day_rows(320) if r["d"][:7] == month and r["d"] <= end]
+    if not days:
+        raise RuntimeError(f"日线中没有 {month} 截至 {end} 的记录")
+    out[month] = (max(r["h"] for r in days),
+                  min(r["l"] for r in days),
+                  days[-1]["c"])
     return out
 
 
 def verify_last_close(sse, asof):
     """交叉校验：月线「当月」收盘价 必须等于 截止日 当天的日线收盘价。
 
-    数据源偶发异常（缓存滞后、盘中值混入、跨月边界）时，月线的当月 close
-    可能与真实收盘价不符。这里用日线单独取一次做对账，不一致就中止本次
-    生成，等下一次运行；宁可晚更新，也不写错数据。
+    当月K线已由日线聚合得出，这里再做一次独立对账：日线里 asof 当天的收盘
+    必须存在且与月线一致。数据源偶发异常（缓存滞后、跨月边界）时能立刻发现
+    并中止本次生成，宁可晚更新，也不写错数据。
     """
     month = asof[:7]
     if month not in sse:
         raise RuntimeError(f"月线中缺少当月 {month} 数据")
     m_close = sse[month][2]
 
-    end = now_bj().strftime("%Y-%m-%d")
-    start = (now_bj() - timedelta(days=40)).strftime("%Y-%m-%d")
-    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
-           f"param=sh000001,day,{start},{end},60,qfq")
-    j = http_json(url)
-    data = j["data"]["sh000001"]
-    arr = data.get("qfqday") or data.get("day")
-    day_close = None
-    for row in arr:
-        if row[0] == asof:
-            day_close = float(row[2])
-            break
+    rows = fetch_sse_day_rows(320)
+    day_close = next((r["c"] for r in rows if r["d"] == asof), None)
     if day_close is None:
         raise RuntimeError(f"日线中找不到截止日 {asof} 的记录")
     if abs(m_close - day_close) > 0.005:
@@ -191,7 +206,7 @@ def fetch_m2_official():
     url = ("https://datacenter-web.eastmoney.com/api/data/v1/get?"
            "reportName=RPT_ECONOMY_CURRENCY_SUPPLY&columns=ALL"
            "&pageSize=240&sortColumns=REPORT_DATE&sortTypes=-1")
-    j = http_json(url)
+    j = http_json(url, referer="https://data.eastmoney.com/")
     out = {}
     for it in j["result"]["data"]:
         m = it["REPORT_DATE"][:7]
