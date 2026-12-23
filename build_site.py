@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 购买力顶底模型 · 公开站生成器
 拉取上证月线 + 官方M2 → 计算购买力通道 → 生成 index.html（自包含）+ data.json
@@ -18,6 +18,58 @@ BJ_TZ = timezone(timedelta(hours=8))
 def now_bj():
     """返回北京时间的当前时间（带时区信息）。"""
     return datetime.now(BJ_TZ)
+
+
+# A股 15:00 收盘，留 30 分钟给数据源聚合当日收盘价。
+CLOSE_SETTLED_MIN = 15 * 60 + 30
+
+
+def last_settled_trade_date():
+    """返回「最近一个已确定收盘」的交易日（YYYY-MM-DD，北京时间口径）。
+
+    为什么不看钟点、只看数据：
+    GitHub 免费版 schedule 延迟 3~9 小时是常态（2026-12-22 六个计划时段
+    全部漂移到次日凌晨），按「运行当刻」判断必然出错——凌晨跑就整日漏更，
+    盘中跑就把盘中价当收盘价（11-24 事故：上午取到 3569.23，真实收盘
+    3548.37）。
+
+    这里改为用日线数据本身反推：取最近若干根日K，最后一个「已确定收盘」
+    的日期就是截止日。
+      - 日期早于今天          -> 已收盘（周末/节假日自动跳过，无需假期表）
+      - 日期等于今天且已过15:30 -> 已收盘
+      - 日期等于今天但未收盘    -> 该根是盘中价，退回前一根
+    数据源没更新到今天的收盘（例如刚过 15:30 接口还没刷新）时，自动退回
+    上一交易日，宁可少更一天也不写错数据，下一次运行会自然补上。
+    """
+    now = now_bj()
+    minutes = now.hour * 60 + now.minute
+    today = now.date().isoformat()
+    try:
+        days = fetch_sse_days()
+    except Exception as e:
+        # 日线接口异常时退化为按星期推算，保证流程不中断
+        print(f"      警告：日线接口异常（{e}），改用日历推算截止日")
+        return _settled_by_calendar()
+
+    for d in reversed(days):
+        if d < today:
+            return d
+        if d == today and minutes >= CLOSE_SETTLED_MIN:
+            return d
+    return days[0] if days else _settled_by_calendar()
+
+
+def _settled_by_calendar():
+    """按星期推算最近已收盘交易日（日线接口不可用时的退化方案）。"""
+    now = now_bj()
+    d = now.date()
+    minutes = now.hour * 60 + now.minute
+    if d.weekday() <= 4 and minutes >= CLOSE_SETTLED_MIN:
+        return d.isoformat()
+    d = d - timedelta(days=1)
+    while d.weekday() > 4:
+        d = d - timedelta(days=1)
+    return d.isoformat()
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 HERE = Path(__file__).resolve().parent
@@ -62,9 +114,33 @@ def http_json(url):
         return json.loads(r.read().decode("utf-8"))
 
 
-def fetch_sse_months(start="1999-01-01"):
-    """腾讯上证月线：{YYYY-MM: (high, low, close)}"""
+def fetch_sse_days(n=12):
+    """腾讯上证日线：返回最近 n 个交易日日期列表（升序，YYYY-MM-DD）。
+
+    仅用于判断「最近一个已收盘交易日」，不参与模型计算。
+    """
     end = now_bj().strftime("%Y-%m-%d")
+    start = (now_bj() - timedelta(days=40)).strftime("%Y-%m-%d")
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+           f"param=sh000001,day,{start},{end},{n},qfq")
+    j = http_json(url)
+    data = j["data"]["sh000001"]
+    arr = data.get("qfqday") or data.get("day")
+    if not arr:
+        raise RuntimeError("日线数据为空")
+    return [row[0] for row in arr][-n:]
+
+
+def fetch_sse_months(start="1999-01-01", end=None):
+    """腾讯上证月线：{YYYY-MM: (high, low, close)}
+
+    end 传入「最近已收盘交易日」（见 last_settled_trade_date）。
+    腾讯接口按 end 截止聚合：当月未走完时，返回的当月记录只累计到 end 当日，
+    close 即该日真实收盘价（实测 end=2026-12-22 -> 当月 close 3603.06，
+    恰为 12-22 收盘；不传 end 则取到盘中实时价，会污染数据）。
+    """
+    if end is None:
+        end = last_settled_trade_date()
     url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
            f"param=sh000001,month,{start},{end},400,qfq")
     j = http_json(url)
@@ -76,6 +152,38 @@ def fetch_sse_months(start="1999-01-01"):
         c, h, l = float(row[2]), float(row[3]), float(row[4])
         out[d[:7]] = (h, l, c)
     return out
+
+
+def verify_last_close(sse, asof):
+    """交叉校验：月线「当月」收盘价 必须等于 截止日 当天的日线收盘价。
+
+    数据源偶发异常（缓存滞后、盘中值混入、跨月边界）时，月线的当月 close
+    可能与真实收盘价不符。这里用日线单独取一次做对账，不一致就中止本次
+    生成，等下一次运行；宁可晚更新，也不写错数据。
+    """
+    month = asof[:7]
+    if month not in sse:
+        raise RuntimeError(f"月线中缺少当月 {month} 数据")
+    m_close = sse[month][2]
+
+    end = now_bj().strftime("%Y-%m-%d")
+    start = (now_bj() - timedelta(days=40)).strftime("%Y-%m-%d")
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+           f"param=sh000001,day,{start},{end},60,qfq")
+    j = http_json(url)
+    data = j["data"]["sh000001"]
+    arr = data.get("qfqday") or data.get("day")
+    day_close = None
+    for row in arr:
+        if row[0] == asof:
+            day_close = float(row[2])
+            break
+    if day_close is None:
+        raise RuntimeError(f"日线中找不到截止日 {asof} 的记录")
+    if abs(m_close - day_close) > 0.005:
+        raise RuntimeError(
+            f"当月收盘价不一致：月线 {m_close} / 日线 {day_close}（截止日 {asof}）")
+    print(f"      校验通过：{asof} 收盘 {day_close}（月线与日线一致）")
 
 
 def fetch_m2_official():
@@ -190,9 +298,27 @@ def build_rows(sse, m2off):
 
 
 def main():
+    # 数据截止日 = 最近一个确定已收盘的交易日。
+    # 用它在源头上保证：无论云端几点运行（含调度延迟到凌晨/周末），
+    # 拿到的都是真实收盘价，而不是盘中价，也不会出现「整日漏更」。
+    asof = last_settled_trade_date()
+    print(f"[0/4] 数据截止日（最近已收盘交易日）：{asof}")
+
     print("[1/4] 拉取上证月线 ...")
-    sse = fetch_sse_months()
+    sse = fetch_sse_months(start="1999-01-01", end=asof)
     print(f"      {len(sse)} 个月，最新 {max(sse)}")
+    if max(sse) > asof[:7]:
+        print(f"      警告：月线包含超出截止日的月份 {max(sse)}")
+
+    # 交叉校验：月线当月收盘价应等于截止日当天的日线收盘价。
+    # 数据源偶发异常（缓存滞后/盘中值混入）时，这里能立刻发现并中止，
+    # 避免把错误价格写进线上页面。
+    try:
+        verify_last_close(sse, asof)
+    except Exception as e:
+        print(f"      页面数据校验未通过：{e}")
+        raise SystemExit(2)
+
     print("[2/4] 拉取官方 M2 ...")
     m2off = fetch_m2_official()
     print(f"      {len(m2off)} 个月官方值，最新 {max(m2off)} = {m2off[max(m2off)]} 万亿")
@@ -243,6 +369,7 @@ def main():
 
     data = {
         "generated": now_bj().strftime("%Y-%m-%d %H:%M"),
+        "asOf": asof,
         "incomplete": incomplete,
         "params": {"Kt": round(Kt, 6), "Bt": round(Bt, 4),
                    "Kb": round(Kb, 6), "Bb": round(Bb, 4)},
