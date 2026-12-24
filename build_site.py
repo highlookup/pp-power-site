@@ -20,8 +20,76 @@ def now_bj():
     return datetime.now(BJ_TZ)
 
 
-# A股 15:00 收盘，留 30 分钟给数据源聚合当日收盘价。
-CLOSE_SETTLED_MIN = 15 * 60 + 30
+# A股 15:00 收盘。15:00 之后行情即定型，无需再等缓冲——
+# 原先写死「15:30 之后才算收盘」是拍脑袋的钟点假设，导致 15:00~15:30
+# 之间点更新会白跑一趟（2026-12-24 就是 15:07 点，退回 12-23 没更新）。
+# 现在改为看实时行情里的「行情时间戳」是否已过 15:00，不再按钟点猜。
+CLOSE_MINUTE = 15 * 60          # 15:00
+QUOTE_STALE_MINUTES = 10        # 行情时间戳超过这么久没动，视为休市
+_UNSET = object()               # 区分「未传参」与「显式传 None」
+
+
+def quote_snapshot():
+    """取上证实时快照：{"close", "quote_time"(datetime), "prev_close"}。
+
+    腾讯 qt.gtimg.cn 返回 GBK，第 3 位是当前价、第 4 位昨收、
+    第 30 位是行情时间戳（格式 YYYYMMDDHHMMSS，如 20261224151300）。
+    该接口不可用时返回 None，由调用方退化为钟点判断。
+    """
+    try:
+        req = urllib.request.Request(
+            QUOTE_API, headers={"User-Agent": UA, "Referer": "https://gu.qq.com/",
+                                "Accept": "*/*", "Connection": "close"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read()
+        txt = raw.decode("gbk", errors="replace")
+        body = txt.split('"')[1] if '"' in txt else ""
+        f = body.split("~")
+        if len(f) < 31:
+            return None
+        ts = f[30].strip()
+        if len(ts) < 14:
+            return None
+        return {
+            "close": float(f[3]),
+            "prev_close": float(f[4]),
+            "quote_time": datetime.strptime(ts[:14], "%Y%m%d%H%M%S").replace(tzinfo=BJ_TZ),
+        }
+    except Exception:
+        return None
+
+
+def day_is_settled(day, now=None, quote=_UNSET):
+    """判断某交易日 day（YYYY-MM-DD）是否已确定收盘。
+
+    优先级：
+      1. day 早于今天              -> 已收盘
+      2. day 晚于今天              -> 未收盘
+      3. 实时行情时间戳就在 day 当天：
+         已过 15:00 -> 已收盘（15:00 一过行情就定型，不用等 15:30 那种假设缓冲）
+         未到 15:00 -> 未收盘
+      4. 实时行情时间戳停在更早日期  -> 未收盘（该日没开市，不能拿旧价格冒充）
+      5. 拿不到实时行情            -> 退化为钟点判断：当天需过 15:00
+
+    quote 参数用于测试注入；不传则内部去取，显式传 None 表示「确认拿不到」。
+    """
+    now = now or now_bj()
+    today = now.date().isoformat()
+    if day < today:
+        return True
+    if day > today:
+        return False
+
+    qt = quote_snapshot() if quote is _UNSET else quote
+    if qt:
+        if qt["quote_time"].date().isoformat() == day:
+            qm = qt["quote_time"].hour * 60 + qt["quote_time"].minute
+            return qm >= CLOSE_MINUTE
+        # 有行情但停在其他日期：说明这天没有成交数据，不能当已收盘
+        return False
+
+    # 拿不到实时行情：按钟点保守判断
+    return now.hour * 60 + now.minute >= CLOSE_MINUTE
 
 
 def last_settled_trade_date():
@@ -34,16 +102,12 @@ def last_settled_trade_date():
     3548.37）。
 
     这里改为用日线数据本身反推：取最近若干根日K，最后一个「已确定收盘」
-    的日期就是截止日。
-      - 日期早于今天          -> 已收盘（周末/节假日自动跳过，无需假期表）
-      - 日期等于今天且已过15:30 -> 已收盘
-      - 日期等于今天但未收盘    -> 该根是盘中价，退回前一根
-    数据源没更新到今天的收盘（例如刚过 15:30 接口还没刷新）时，自动退回
+    的日期就是截止日。是否已收盘由 day_is_settled 用实时行情时间戳判定，
+    而不是写死 15:30 缓冲。
+    数据源没更新到今天的收盘（例如刚过 15:00 接口还没刷新）时，自动退回
     上一交易日，宁可少更一天也不写错数据，下一次运行会自然补上。
     """
-    now = now_bj()
-    minutes = now.hour * 60 + now.minute
-    today = now.date().isoformat()
+    today = now_bj().date().isoformat()
     try:
         days = fetch_sse_days()
     except Exception as e:
@@ -51,10 +115,11 @@ def last_settled_trade_date():
         print(f"      警告：日线接口异常（{e}），改用日历推算截止日")
         return _settled_by_calendar()
 
+    qt = quote_snapshot()
     for d in reversed(days):
-        if d < today:
+        if day_is_settled(d, quote=qt):
             return d
-        if d == today and minutes >= CLOSE_SETTLED_MIN:
+        if d < today:
             return d
     return days[0] if days else _settled_by_calendar()
 
@@ -63,8 +128,7 @@ def _settled_by_calendar():
     """按星期推算最近已收盘交易日（日线接口不可用时的退化方案）。"""
     now = now_bj()
     d = now.date()
-    minutes = now.hour * 60 + now.minute
-    if d.weekday() <= 4 and minutes >= CLOSE_SETTLED_MIN:
+    if d.weekday() <= 4 and now.hour * 60 + now.minute >= CLOSE_MINUTE:
         return d.isoformat()
     d = d - timedelta(days=1)
     while d.weekday() > 4:
